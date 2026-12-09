@@ -1,4 +1,6 @@
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class SplitError(ValueError):
@@ -23,7 +25,16 @@ def load_dev_trace(path: str) -> list[dict]:
 
     Xem docs/GUIDE.md § CP1, docs/CONTRACTS.md § Tác vụ và trace.
     """
-    raise NotImplementedError("TODO T1: load_dev_trace")
+    text = Path(path).read_text(encoding="utf-8")
+    rows: list[dict] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict) or row.get("split") != "dev":
+            raise SplitError("Trace row thiếu split hoặc không thuộc split dev")
+        rows.append(row)
+    return rows
 
 
 def cluster_failures(rows: list[dict], min_size: int = 3) -> list[Cluster]:
@@ -38,4 +49,47 @@ def cluster_failures(rows: list[dict], min_size: int = 3) -> list[Cluster]:
 
     Xem docs/GUIDE.md § CP1, docs/CONTRACTS.md § Hàm học viên.
     """
-    raise NotImplementedError("TODO T1: cluster_failures")
+    if min_size < 1:
+        raise ValueError("min_size phải >= 1")
+    for row in rows:
+        if not isinstance(row, dict) or row.get("split") != "dev":
+            raise SplitError("Trace row không thuộc split dev")
+
+    groups: dict[str, dict] = {}
+    for row in rows:
+        if row.get("passed", False):
+            continue
+        family = row.get("family")
+        if not family:
+            continue
+        tags = list(row.get("failed_tags") or [])
+        events = [e for e in (row.get("events") or []) if isinstance(e, dict) and e.get("type") == "test_result"]
+        if not tags:
+            for ev in events:
+                if ev.get("failed_tags"):
+                    tags = list(ev["failed_tags"])
+                    break
+        if not tags:
+            continue
+        key = f"{family}:{tags[0]}"
+        entry = groups.setdefault(key, {"task_ids": [], "seen_tasks": set(), "failing_ev": [], "all_ev": []})
+        task_id = row.get("task_id")
+        if task_id and task_id not in entry["seen_tasks"]:
+            entry["seen_tasks"].add(task_id)
+            entry["task_ids"].append(task_id)
+        for ev in events:
+            item = {"task_id": task_id, "split": "dev", "event": ev}
+            if not ev.get("passed", True):
+                entry["failing_ev"].append(item)
+            entry["all_ev"].append(item)
+
+    clusters: list[Cluster] = []
+    for key in sorted(groups):
+        entry = groups[key]
+        task_ids = sorted(entry["task_ids"])
+        evidence = entry["failing_ev"] if len(entry["failing_ev"]) >= 2 else entry["all_ev"]
+        if len(task_ids) >= min_size and len(evidence) >= 2:
+            clusters.append(Cluster(key=key, task_ids=task_ids, evidence=evidence, hypothesis="", split="dev"))
+
+    clusters.sort(key=lambda c: (-len(c.task_ids), c.key))
+    return clusters
